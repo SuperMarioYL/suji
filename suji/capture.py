@@ -319,9 +319,27 @@ def ingest_capture(
     ):
         return 0
 
-    source_id = store.upsert_source(
-        ref, source_content_for(ref, text, store, fetcher_for)
+    rebaseline = (
+        existing is not None
+        and ref.source_kind is not SourceKind.DOC_ID
+        and store.source_needs_rebaseline(existing.id)  # type: ignore[arg-type]
     )
+    fetched: Optional[str] = None
+    if rebaseline:
+        # A legacy row's stored fingerprint is over the captured window text,
+        # not the source's own representation. Read the source once through its
+        # fetcher and re-baseline the row (and its facts) onto that revision.
+        fetched = read_source_content((fetcher_for or make_fetcher)(ref), ref)
+        if fetched is not None:
+            content = fetched
+        else:
+            known = store.source_last_content(existing.id)  # type: ignore[arg-type]
+            content = known if known.strip() else text
+    else:
+        content = source_content_for(ref, text, store, fetcher_for)
+    source_id = store.upsert_source(ref, content)
+    if rebaseline and fetched is not None:
+        store.rebaseline_source(source_id, fetched)
     fp = store.source_fingerprint(source_id)
 
     count = 0

@@ -4,6 +4,37 @@ SuJi (溯记) — local ambient screen-memory with per-fact source provenance an
 cascade-invalidation when a source mutates. Versions follow the tagged releases;
 each entry lists what actually changed in the code.
 
+## 0.5.0 — 2027-01-01
+
+Fixes to the cascade's capture gate, source reading and legacy-database path.
+
+- **An unchanged window no longer re-mints stale facts.** Re-capturing a window
+  whose text had not changed extracted the old text again and stored it as fresh
+  under the source's cascade-advanced fingerprint, silently undoing the stale
+  verdict on the normal 5-second loop. A matching window-text fingerprint is now
+  "nothing new to ingest": the capture returns 0 before reading the source or
+  extracting, and `record_capture` runs only after extraction succeeds so a failed
+  extraction is retried on the next tick.
+- **Legacy source rows are re-baselined instead of falsely staled.** Rows written
+  before v0.3.0 stored a fingerprint over the captured window text; the first
+  re-check against the fetched HTML reported a mutation and staled every fact.
+  The migration marks those rows, and the first capture or recheck records the
+  fetched revision and re-binds their facts without marking them stale (an
+  unreadable source stays pending).
+- **URL responses are decoded with their declared charset.** Always decoding as
+  UTF-8 with replacement collapsed distinct GBK bytes to U+FFFD, so a real edit
+  left the fingerprint unchanged; and a body that cannot be decoded cleanly is
+  now a failed read (`unverifiable`), not lossy content.
+- **`~` file keys are expanded** at the file-access and watcher boundaries, so a
+  `~/...` source can be read and watched while the stored key stays unchanged.
+- **Transport failures are per-source `unverifiable`.** A truncated HTTP response
+  (`http.client.IncompleteRead`) escaped `UrlFetcher.fetch` and aborted
+  `suji stale` with a traceback, leaving later sources unchecked; the fetcher
+  catches `HTTPException`, `recheck_all` isolates per-source errors, and the
+  menu-bar recheck action reports failure instead of raising.
+- **`suji ask` escapes the echoed query** on the no-match path, so bracketed
+  queries print verbatim instead of losing tokens or raising `MarkupError`.
+
 ## 0.4.0 — 2026-11-27
 
 Fixes to the cascade's error paths and to what the read-back surfaces report.

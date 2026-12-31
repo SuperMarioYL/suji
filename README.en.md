@@ -74,8 +74,8 @@ ask is a database keyword search, not model question answering. stale refetches 
 
 | Source/output | Current boundary |
 |---|---|
-| Local text files | FileFetcher reads UTF-8 text |
-| URL | HTTP retrieval of text/HTML |
+| Local text files | FileFetcher reads UTF-8 text (`~` paths are expanded) |
+| URL | HTTP retrieval of text/HTML, decoded with the declared charset |
 | Cloud document ID | Currently unverifiable |
 | macOS AX | Accessible-text capture with optional dependencies and permission |
 | SQLite / CLI | Facts, sources, fingerprints, diffs and search |
@@ -98,11 +98,11 @@ ask is a database keyword search, not model question answering. stale refetches 
 
 The model endpoint defaults to local but can be configured elsewhere; network isolation is not enforced. Without NO_LLM, the model extractor is selected. A failed request does not automatically become a successful rule extraction.
 
-URL rechecks retrieve raw HTML; a source's fingerprint is computed at capture time from the source's own content, read through the same fetcher the recheck uses, so a recheck compares like with like instead of the captured window text. A page whose markup itself changes between two fetches can still report a change; body normalization is still absent. Unreadable sources return unverifiable and are skipped, so a previous fresh label is not a newly successful verification. File watching covers sources present at startup; explicitly run stale for new sources.
+URL rechecks retrieve raw HTML; a source's fingerprint is computed at capture time from the source's own content, read through the same fetcher the recheck uses, so a recheck compares like with like instead of the captured window text. Responses are decoded with the charset declared in Content-Type (UTF-8 when none is declared); a body that cannot be decoded under its declared charset is treated as unreadable. A page whose markup itself changes between two fetches can still report a change; body normalization is still absent. Unreadable sources return unverifiable and are skipped, so a previous fresh label is not a newly successful verification; one source failing to read is reported as unverifiable for that source and the remaining sources are still checked. Source rows created by v0.2.0 or earlier are re-baselined onto their own representation on the first capture or recheck instead of being falsely marked stale. File watching covers sources present at startup; explicitly run stale for new sources.
 
 ## Recorded demo
 
-Real v0.4.0 file-capture interface, rule extraction, SQLite and rechecking. No screen is read, URL fetched or model called; temporary files are cleaned up.
+Real v0.5.0 file-capture interface, rule extraction, SQLite and rechecking. No screen is read, URL fetched or model called; temporary files are cleaned up.
 
 [Inputs, commands and complete output](docs/demo-results.json)
 

@@ -13,6 +13,8 @@ writes ``status`` — honoring the mvp_plan.md §2 invariant.
 
 from __future__ import annotations
 
+import http.client
+import os
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -56,14 +58,22 @@ class UrlFetcher:
         try:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:  # noqa: S310
                 raw = resp.read()
-        except (urllib.error.URLError, OSError, ValueError):
+                charset = resp.headers.get_content_charset()
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            OSError,
+            ValueError,
+        ):
             return None
-        # 公众号 articles are UTF-8 HTML; the fingerprint is over the raw
-        # fetched bytes-as-text so a re-fetch of the same content is stable.
-        charset = "utf-8"
+        # Decode with the charset the response declares (a GBK 公众号 page read
+        # as UTF-8 with replacement collapses distinct bytes to U+FFFD, so a
+        # real edit leaves the fingerprint unchanged). No declared charset keeps
+        # the UTF-8 default. Bytes that cannot be decoded cleanly are a failed
+        # read, not lossy content to fingerprint.
         try:
-            return raw.decode(charset, errors="replace")
-        except Exception:
+            return raw.decode(charset or "utf-8")
+        except (LookupError, UnicodeDecodeError):
             return None
 
 
@@ -74,7 +84,7 @@ class FileFetcher:
         self._encoding = encoding
 
     def fetch(self, source: SourceRef) -> Optional[str]:
-        path = source.doc_url_or_id
+        path = os.path.expanduser(source.doc_url_or_id)
         try:
             with open(path, "rb") as fh:
                 return fh.read().decode(self._encoding, errors="replace")
@@ -169,6 +179,27 @@ class Cascade:
         if source is None:
             return CascadeResult(source_id=source_id, error="source not found")
         fetcher = self._fetcher_for(source)
+        if self._store.source_needs_rebaseline(source_id):
+            # A row written before sources recorded their own representation:
+            # its stored fingerprint is over the captured window text, so the
+            # fetched content would look like a mutation and stale every fact.
+            # Re-baseline it onto the fetched revision and re-bind its facts
+            # without staling them; an unreadable source stays pending for the
+            # next attempt.
+            content = read_source_content(fetcher, source)
+            if content is None:
+                return CascadeResult(
+                    source_id=source_id,
+                    error="unverifiable",
+                    new_fingerprint=self._store.source_fingerprint(source_id),
+                )
+            new_fp = self._store.rebaseline_source(source_id, content)
+            return CascadeResult(
+                source_id=source_id,
+                mutated=False,
+                stale_count=0,
+                new_fingerprint=new_fp,
+            )
         content = read_source_content(fetcher, source)
         if content is None:
             # Could not re-fetch (offline / cloud doc / file gone / blank read)
@@ -217,10 +248,20 @@ class Cascade:
         )
 
     def recheck_all(self) -> list[CascadeResult]:
-        """Re-check every known source (the periodic-loop entry point)."""
+        """Re-check every known source (the periodic-loop entry point).
+
+        One source's failure must not abort the run: an unexpected error while
+        reading a source is reported as unverifiable for that source so the
+        remaining sources are still evaluated.
+        """
         results: list[CascadeResult] = []
         for source in self._store.list_sources():
-            results.append(self.recheck_source(source.id))  # type: ignore[arg-type]
+            try:
+                results.append(self.recheck_source(source.id))  # type: ignore[arg-type]
+            except Exception:
+                results.append(
+                    CascadeResult(source_id=source.id, error="unverifiable")  # type: ignore[arg-type]
+                )
         return results
 
 
@@ -233,7 +274,8 @@ def start_file_watcher(
     ``path`` is the key the caller passed in, not the path watchdog reports:
     watchdog resolves symlinks (macOS ``/tmp`` is ``/private/tmp``), so a caller
     that looks a source up by its stored key verbatim would otherwise never
-    match and the edit would be dropped silently.
+    match and the edit would be dropped silently. A ``~/...`` key is expanded
+    for the filesystem lookup while the caller still receives its own key.
 
     Returns the started Observer (call ``.stop()`` / ``.join()`` to end).
     ``watchdog`` is a core dep and installs cross-platform; the watcher only
@@ -242,9 +284,7 @@ def start_file_watcher(
     from watchdog.events import FileSystemEventHandler  # type: ignore
     from watchdog.observers import Observer  # type: ignore
 
-    import os
-
-    by_realpath = {os.path.realpath(p): p for p in paths}
+    by_realpath = {os.path.realpath(os.path.expanduser(p)): p for p in paths}
 
     class _Handler(FileSystemEventHandler):
         def _emit(self, event) -> None:
@@ -263,7 +303,7 @@ def start_file_watcher(
     observer = Observer()
     seen: set[str] = set()
     for path in paths:
-        watch = os.path.dirname(os.path.realpath(path)) or "."
+        watch = os.path.dirname(os.path.realpath(os.path.expanduser(path))) or "."
         if watch in seen:
             continue
         seen.add(watch)

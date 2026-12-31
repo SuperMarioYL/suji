@@ -75,7 +75,10 @@ def ask(
     try:
         facts = store.search_facts(query)
         if not facts:
-            console.print(f"[yellow]未找到匹配「{query}」的事实。[/yellow]")
+            # The echoed query is captured input too: rich would parse a
+            # "[red]"-shaped token as markup and drop it (or raise on a bare
+            # closing tag).
+            console.print(f"[yellow]未找到匹配「{escape(query)}」的事实。[/yellow]")
             console.print(
                 "[dim]先在菜单栏点「开始记忆」抓取，或用 examples/seed_demo.py "
                 "灌入示例数据。[/dim]"

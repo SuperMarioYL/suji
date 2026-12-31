@@ -15,13 +15,16 @@ created by an older version gains the newer column instead of failing.
 
 from __future__ import annotations
 
+import contextlib
+import http.server
+import socketserver
 import sqlite3
 import threading
 import time
 
 import pytest
 
-from suji.cascade import Cascade, start_file_watcher
+from suji.cascade import Cascade, UrlFetcher, start_file_watcher
 from suji.capture import CapturedText, ingest_capture
 from suji.llm import RuleBasedExtractor
 from suji.provenance import fingerprint, make_source_ref
@@ -248,6 +251,280 @@ def test_file_watcher_reports_the_stored_key_for_a_symlinked_path(tmp_path):
     try:
         source_id = store.upsert_source(
             make_source_ref("com.kingsoft.writer", key, "report"), _ARTICLE_V1
+        )
+        store.add_fact(source_id, "Q3 营收 4.2 亿", fingerprint(_ARTICLE_V1))
+
+        seen: list[str] = []
+
+        def on_change(changed: str) -> None:
+            seen.append(changed)
+            for src in store.list_sources():
+                if src.doc_url_or_id == changed:  # menu_bar.py's exact lookup
+                    Cascade(store).recheck_source(src.id)  # type: ignore[arg-type]
+
+        observer = start_file_watcher([key], on_change)
+        try:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if store.list_facts(source_id=source_id)[0].status == "stale":
+                    break
+                target.write_text(_ARTICLE_V2, encoding="utf-8")
+                time.sleep(0.25)
+        finally:
+            observer.stop()  # type: ignore[attr-defined]
+            observer.join()  # type: ignore[attr-defined]
+
+        assert seen and seen[0] == key
+        assert store.list_facts(source_id=source_id)[0].status == "stale"
+    finally:
+        store.close()
+
+
+# --------------------------------------------------------------------------- #
+# Legacy v0.2.0 rows: re-baseline onto the source's own representation
+# --------------------------------------------------------------------------- #
+_LEGACY_HTML_V1 = (
+    "<html><body><p>Q3 营收 4.2 亿，同比增长 12%。</p></body></html>"
+)
+_LEGACY_WINDOW = "Q3 营收 4.2 亿，同比增长 12%。"
+
+
+class _StaticFetcher:
+    def __init__(self, content):
+        self._content = content
+
+    def fetch(self, source):
+        return self._content
+
+
+class _UnreachableFetcher:
+    def fetch(self, source):
+        return None
+
+
+@contextlib.contextmanager
+def _serving_page(html: str):
+    state = {"html": html}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = state["html"].encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    try:
+        server = socketserver.TCPServer(("127.0.0.1", 0), _Handler)
+    except OSError as exc:
+        pytest.skip(f"cannot bind a local socket: {exc}")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/article.html", state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _seed_legacy_url_row(db, url: str, window_text: str, fact_text: str) -> None:
+    """A v0.2.0-schema database with a URL source fingerprinted over window text."""
+    legacy = sqlite3.connect(str(db))
+    legacy.executescript(_LEGACY_SCHEMA)
+    legacy.execute(
+        "INSERT INTO sources (app_bundle, doc_url_or_id, doc_title, source_kind,"
+        " capture_context, fingerprint, last_content, last_checked_at, created_at)"
+        " VALUES ('com.apple.Safari', ?, 'article', 'url', 'ax', ?, ?,"
+        " '2026-09-15T00:00:00+00:00', '2026-09-15T00:00:00+00:00')",
+        (url, fingerprint(window_text), window_text),
+    )
+    legacy.execute(
+        "INSERT INTO facts (source_id, text, captured_at, source_fingerprint, status)"
+        " VALUES (1, ?, '2026-09-15T00:00:00+00:00', ?, 'fresh')",
+        (fact_text, fingerprint(window_text)),
+    )
+    legacy.commit()
+    legacy.close()
+
+
+def test_legacy_url_source_is_rebaselined_on_first_recheck(tmp_path):
+    """The first recheck of a v0.2.0 row must not report a false mutation.
+
+    The row's fingerprint is over the captured window text; the fetcher reads
+    the page's HTML. Re-baselining records the fetched revision and re-binds
+    the fact without staling it, and a genuine later edit still cascades.
+    """
+    with _serving_page(_LEGACY_HTML_V1) as (url, state):
+        db = tmp_path / "legacy.db"
+        _seed_legacy_url_row(db, url, _LEGACY_WINDOW, _LEGACY_WINDOW)
+
+        store = SuJiStore(str(db))
+        try:
+            source_id = store.list_sources()[0].id
+            assert store.source_needs_rebaseline(source_id) is True
+            cascade = Cascade(store, fetcher_for=lambda _s: UrlFetcher())
+
+            first = cascade.recheck_source(source_id)
+            assert first.error == ""
+            assert first.mutated is False
+            assert first.stale_count == 0
+            assert store.source_last_content(source_id) == _LEGACY_HTML_V1
+            assert store.source_fingerprint(source_id) == fingerprint(_LEGACY_HTML_V1)
+            fact = store.list_facts(source_id=source_id)[0]
+            assert fact.status == "fresh"
+            assert fact.source_fingerprint == fingerprint(_LEGACY_HTML_V1)
+            assert store.source_needs_rebaseline(source_id) is False
+
+            # A second recheck compares like with like and stays clean.
+            second = cascade.recheck_source(source_id)
+            assert second.mutated is False
+            assert second.stale_count == 0
+
+            # A genuine edit after re-baselining cascades over the fetched HTML.
+            state["html"] = _LEGACY_HTML_V1.replace("4.2", "4.3")
+            edited = cascade.recheck_source(source_id)
+            assert edited.mutated is True
+            assert edited.stale_count == 1
+            stale = store.list_stale()[0]
+            assert stale.status == "stale"
+            assert "4.2 亿" in stale.diff and "4.3 亿" in stale.diff
+            assert "<html>" in stale.diff
+        finally:
+            store.close()
+
+
+def test_legacy_row_stays_pending_when_the_first_recheck_cannot_read(tmp_path):
+    """An unreadable first check is unverifiable and leaves the row pending."""
+    db = tmp_path / "legacy.db"
+    _seed_legacy_url_row(
+        db, "https://mp.weixin.qq.com/s/legacy", _LEGACY_WINDOW, _LEGACY_WINDOW
+    )
+
+    store = SuJiStore(str(db))
+    try:
+        source_id = store.list_sources()[0].id
+        offline = Cascade(store, fetcher_for=lambda _s: _UnreachableFetcher())
+        result = offline.recheck_source(source_id)
+        assert result.error == "unverifiable"
+        assert result.mutated is False
+        assert result.stale_count == 0
+        assert store.list_facts(source_id=source_id)[0].status == "fresh"
+        assert store.source_needs_rebaseline(source_id) is True
+
+        # A later readable check re-baselines the row.
+        readable = Cascade(store, fetcher_for=lambda _s: _StaticFetcher(_LEGACY_HTML_V1))
+        again = readable.recheck_source(source_id)
+        assert again.error == ""
+        assert again.mutated is False
+        assert again.stale_count == 0
+        assert store.source_needs_rebaseline(source_id) is False
+        assert store.source_last_content(source_id) == _LEGACY_HTML_V1
+        assert store.list_facts(source_id=source_id)[0].status == "fresh"
+    finally:
+        store.close()
+
+
+def test_first_capture_rebaselines_a_legacy_row_without_staling(tmp_path):
+    """The capture path re-baselines too: the first capture of a legacy row."""
+    with _serving_page(_LEGACY_HTML_V1) as (url, _state):
+        db = tmp_path / "legacy.db"
+        _seed_legacy_url_row(db, url, _LEGACY_WINDOW, _LEGACY_WINDOW)
+
+        class _WindowCapturer:
+            def capture(self) -> CapturedText:
+                return CapturedText(
+                    text=_LEGACY_WINDOW,
+                    app_bundle="com.apple.Safari",
+                    doc_url_or_id=url,
+                    doc_title="article",
+                    capture_context="ax",
+                )
+
+        store = SuJiStore(str(db))
+        try:
+            # The fact is already known under the re-baselined revision, so the
+            # capture adds nothing and the existing fact stays fresh.
+            assert ingest_capture(
+                _WindowCapturer(), RuleBasedExtractor(), store,
+                fetcher_for=lambda _r: UrlFetcher(),
+            ) == 0
+            source_id = store.list_sources()[0].id
+            assert store.source_needs_rebaseline(source_id) is False
+            assert store.source_last_content(source_id) == _LEGACY_HTML_V1
+            fact = store.list_facts(source_id=source_id)[0]
+            assert fact.status == "fresh"
+            assert fact.source_fingerprint == fingerprint(_LEGACY_HTML_V1)
+
+            result = Cascade(
+                store, fetcher_for=lambda _r: UrlFetcher()
+            ).recheck_source(source_id)
+            assert result.mutated is False
+            assert result.stale_count == 0
+            assert store.list_facts(source_id=source_id)[0].status == "fresh"
+        finally:
+            store.close()
+
+
+def test_v0_4_rows_are_not_marked_for_rebaseline(tmp_path):
+    """A database written by v0.4.0 already records its own representation."""
+    db = tmp_path / "v04.db"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(_LEGACY_SCHEMA)
+    conn.execute(
+        "ALTER TABLE sources ADD COLUMN capture_fingerprint TEXT NOT NULL DEFAULT ''"
+    )
+    conn.execute(
+        "INSERT INTO sources (app_bundle, doc_url_or_id, doc_title, source_kind,"
+        " capture_context, fingerprint, last_content, last_checked_at, created_at,"
+        " capture_fingerprint)"
+        " VALUES ('com.apple.Safari', 'https://mp.weixin.qq.com/s/v4', 'article', 'url',"
+        " 'ax', ?, ?, '2026-11-27T00:00:00+00:00', '2026-11-27T00:00:00+00:00', ?)",
+        (
+            fingerprint(_LEGACY_HTML_V1),
+            _LEGACY_HTML_V1,
+            fingerprint(_LEGACY_WINDOW),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    store = SuJiStore(str(db))
+    try:
+        source_id = store.list_sources()[0].id
+        assert store.source_needs_rebaseline(source_id) is False
+        result = Cascade(
+            store, fetcher_for=lambda _s: _StaticFetcher(_LEGACY_HTML_V1)
+        ).recheck_source(source_id)
+        assert result.mutated is False
+        assert result.stale_count == 0
+        assert store.source_fingerprint(source_id) == fingerprint(_LEGACY_HTML_V1)
+    finally:
+        store.close()
+
+
+# --------------------------------------------------------------------------- #
+# ~/... keys are expanded at the file-access and watcher boundaries
+# --------------------------------------------------------------------------- #
+def test_file_watcher_reports_the_stored_key_for_a_tilde_path(tmp_path, monkeypatch):
+    """A ~/... source receives its own key from the watcher and cascades."""
+    pytest.importorskip("watchdog")
+
+    home = tmp_path / "home"
+    (home / "suji-probe").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    target = home / "suji-probe" / "notes.txt"
+    target.write_text(_ARTICLE_V1, encoding="utf-8")
+    key = "~/suji-probe/notes.txt"
+
+    store = SuJiStore(str(tmp_path / "suji.db"))
+    try:
+        source_id = store.upsert_source(
+            make_source_ref("com.kingsoft.writer", key, "notes"), _ARTICLE_V1
         )
         store.add_fact(source_id, "Q3 营收 4.2 亿", fingerprint(_ARTICLE_V1))
 

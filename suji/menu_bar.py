@@ -107,8 +107,12 @@ def _build_app(capturer: Capturer, extractor: FactExtractor, store: SuJiStore):
 
         @rumps.clicked("校验失效")  # type: ignore[attr-defined]
         def recheck_now(self, _item):  # type: ignore[override]
-            summary = summarize_recheck(Cascade(self._store).recheck_all())
-            stales = len(self._store.list_stale())
+            try:
+                summary = summarize_recheck(Cascade(self._store).recheck_all())
+                stales = len(self._store.list_stale())
+            except Exception as exc:  # never raise out of a menu action
+                rumps.notification("溯记", "来源再校验失败", str(exc))  # type: ignore[attr-defined]
+                return
             if stales:
                 msg = f"{summary.mutated} 个来源变更，{stales} 条事实失效"
             elif summary.sources == 0:

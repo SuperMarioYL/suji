@@ -842,3 +842,268 @@ def test_summarize_recheck_classifies_what_was_read(tmp_path):
         assert summary.mutated == 1
     finally:
         store.close()
+
+
+# --------------------------------------------------------------------------- #
+# URL responses decode with their declared charset (v0.5.0)
+# --------------------------------------------------------------------------- #
+_GBK_V1 = "Q3 的营收 4.2 亿"
+_GBK_V2 = "Q3 是营收 4.2 亿"
+_GBK_HTML_V1 = f"<html><body><p>{_GBK_V1}</p></body></html>"
+_GBK_HTML_V2 = f"<html><body><p>{_GBK_V2}</p></body></html>"
+
+
+@contextlib.contextmanager
+def _serving_raw(content_type: str):
+    """Serve mutable raw bytes with an explicit Content-Type (charset tests)."""
+    state = {"body": b"", "content_type": content_type}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = state["body"]
+            self.send_response(200)
+            self.send_header("Content-Type", state["content_type"])
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    try:
+        server = socketserver.TCPServer(("127.0.0.1", 0), _Handler)
+    except OSError as exc:
+        pytest.skip(f"cannot bind a local socket: {exc}")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/article.html", state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_gbk_page_decodes_with_its_declared_charset_and_detects_a_real_edit(tmp_path):
+    """A same-byte-length GBK edit must move the fingerprint and print real text."""
+    with _serving_raw("text/html; charset=gbk") as (url, state):
+        state["body"] = _GBK_HTML_V1.encode("gbk")
+        store = SuJiStore(str(tmp_path / "suji.db"))
+        try:
+            assert ingest_capture(
+                _UrlCapturer(_GBK_V1, url), RuleBasedExtractor(), store,
+                fetcher_for=lambda _r: UrlFetcher(),
+            ) >= 1
+            source_id = store.list_sources()[0].id
+            cascade = Cascade(store, fetcher_for=lambda _r: UrlFetcher())
+
+            # Control: an unchanged GBK page is not a mutation.
+            unchanged = cascade.recheck_source(source_id)
+            assert unchanged.mutated is False
+            assert unchanged.stale_count == 0
+
+            # "的" → "是": the same GBK byte length, a visible edit.
+            state["body"] = _GBK_HTML_V2.encode("gbk")
+            edited = cascade.recheck_source(source_id)
+            assert edited.mutated is True
+            assert edited.stale_count == 1
+
+            stored = store.source_last_content(source_id)
+            assert _GBK_V2 in stored
+            assert "\ufffd" not in stored
+            stale = store.list_stale()[0]
+            assert stale.status == "stale"
+            assert _GBK_V2 in stale.diff
+            assert "\ufffd" not in stale.diff
+        finally:
+            store.close()
+
+
+def test_the_same_page_served_as_utf8_is_not_a_mutation(tmp_path):
+    """Decoding by the declared charset makes an encoding change invisible."""
+    with _serving_raw("text/html; charset=gbk") as (url, state):
+        state["body"] = _GBK_HTML_V1.encode("gbk")
+        store = SuJiStore(str(tmp_path / "suji.db"))
+        try:
+            ingest_capture(
+                _UrlCapturer(_GBK_V1, url), RuleBasedExtractor(), store,
+                fetcher_for=lambda _r: UrlFetcher(),
+            )
+            source_id = store.list_sources()[0].id
+
+            state["content_type"] = "text/html; charset=utf-8"
+            state["body"] = _GBK_HTML_V1.encode("utf-8")
+            result = Cascade(
+                store, fetcher_for=lambda _r: UrlFetcher()
+            ).recheck_source(source_id)
+            assert result.mutated is False
+            assert result.stale_count == 0
+        finally:
+            store.close()
+
+
+def test_gbk_page_ascii_edit_changes_the_fingerprint(tmp_path):
+    """A plain ASCII edit to a GBK page still cascades to stale."""
+    with _serving_raw("text/html; charset=gbk") as (url, state):
+        state["body"] = _GBK_HTML_V1.encode("gbk")
+        store = SuJiStore(str(tmp_path / "suji.db"))
+        try:
+            ingest_capture(
+                _UrlCapturer(_GBK_V1, url), RuleBasedExtractor(), store,
+                fetcher_for=lambda _r: UrlFetcher(),
+            )
+            source_id = store.list_sources()[0].id
+
+            state["body"] = _GBK_HTML_V1.replace("4.2", "4.3").encode("gbk")
+            result = Cascade(
+                store, fetcher_for=lambda _r: UrlFetcher()
+            ).recheck_source(source_id)
+            assert result.mutated is True
+            assert result.stale_count == 1
+            assert "4.3 亿" in store.list_stale()[0].diff
+        finally:
+            store.close()
+
+
+def test_a_body_that_cannot_be_decoded_is_unverifiable(tmp_path):
+    """Bytes that do not decode under the declared charset are a failed read."""
+    with _serving_raw("text/html; charset=utf-8") as (url, state):
+        state["body"] = _GBK_HTML_V1.encode("utf-8")
+        store = SuJiStore(str(tmp_path / "suji.db"))
+        try:
+            ingest_capture(
+                _UrlCapturer(_GBK_V1, url), RuleBasedExtractor(), store,
+                fetcher_for=lambda _r: UrlFetcher(),
+            )
+            source_id = store.list_sources()[0].id
+
+            state["body"] = b"\xff\xfe\xfa"  # invalid UTF-8
+            source = store.get_source(source_id)
+            assert source is not None and UrlFetcher().fetch(source) is None
+            result = Cascade(
+                store, fetcher_for=lambda _r: UrlFetcher()
+            ).recheck_source(source_id)
+            assert result.error == "unverifiable"
+            assert result.mutated is False
+            assert {
+                f.status for f in store.list_facts(source_id=source_id)  # type: ignore[arg-type]
+            } == {"fresh"}
+        finally:
+            store.close()
+
+
+# --------------------------------------------------------------------------- #
+# ~/... file keys expand at the file-access boundary (v0.5.0)
+# --------------------------------------------------------------------------- #
+def test_tilde_file_source_rechecks_and_stales_like_the_absolute_path(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    (home / "suji-probe").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    path = home / "suji-probe" / "notes.txt"
+    path.write_text(_ARTICLE_V1, encoding="utf-8")
+
+    store = SuJiStore(str(tmp_path / "suji.db"))
+    try:
+        ref = make_source_ref("com.kingsoft.writer", "~/suji-probe/notes.txt", "notes")
+        assert ref.source_kind is SourceKind.FILE
+        source_id = store.upsert_source(ref, _ARTICLE_V1)
+        store.add_fact(source_id, "Q3 营收 4.2 亿", fingerprint(_ARTICLE_V1))
+
+        path.write_text(_ARTICLE_V2, encoding="utf-8")
+        result = Cascade(store).recheck_source(source_id)
+
+        assert result.error == ""
+        assert result.mutated is True
+        assert result.stale_count == 1
+        stale = store.list_stale()[0]
+        assert stale.status == "stale"
+        assert "4.2 亿" in stale.diff and "4.3 亿" in stale.diff
+    finally:
+        store.close()
+
+
+def test_missing_tilde_file_source_is_unverifiable(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    store = SuJiStore(str(tmp_path / "suji.db"))
+    try:
+        source_id = store.upsert_source(
+            make_source_ref("com.kingsoft.writer", "~/suji-probe/missing.txt", "notes"),
+            _ARTICLE_V1,
+        )
+        store.add_fact(source_id, "Q3 营收 4.2 亿", fingerprint(_ARTICLE_V1))
+
+        result = Cascade(store).recheck_source(source_id)
+        assert result.error == "unverifiable"
+        assert result.mutated is False
+        assert store.list_facts(source_id=source_id)[0].status == "fresh"
+    finally:
+        store.close()
+
+
+# --------------------------------------------------------------------------- #
+# Transport failures are per-source unverifiable (v0.5.0)
+# --------------------------------------------------------------------------- #
+@contextlib.contextmanager
+def _serving_truncated():
+    """Announce a 100-byte body, send 6 bytes and close (IncompleteRead)."""
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b"Q3 4.2")
+            self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    try:
+        server = socketserver.TCPServer(("127.0.0.1", 0), _Handler)
+    except OSError as exc:
+        pytest.skip(f"cannot bind a local socket: {exc}")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/page.html"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_truncated_response_is_unverifiable_and_later_sources_are_still_rechecked(
+    tmp_path,
+):
+    path = tmp_path / "article.txt"
+    path.write_text(_ARTICLE_V1, encoding="utf-8")
+    with _serving_truncated() as url:
+        store = SuJiStore(str(tmp_path / "suji.db"))
+        try:
+            url_id = store.upsert_source(
+                make_source_ref("com.apple.Safari", url, "page"), _HTML_V1
+            )
+            store.add_fact(url_id, "Q3 营收 4.2 亿", fingerprint(_HTML_V1))
+            file_id = store.upsert_source(
+                make_source_ref("com.kingsoft.writer", str(path), "file"), _ARTICLE_V1
+            )
+            store.add_fact(file_id, "Q3 营收 4.2 亿", fingerprint(_ARTICLE_V1))
+            path.write_text(_ARTICLE_V2, encoding="utf-8")
+
+            source = store.get_source(url_id)
+            assert source is not None and UrlFetcher().fetch(source) is None
+
+            results = Cascade(store).recheck_all()
+
+            assert len(results) == 2
+            by_id = {r.source_id: r for r in results}
+            assert by_id[url_id].error == "unverifiable"
+            assert by_id[url_id].mutated is False
+            assert by_id[file_id].mutated is True
+            assert by_id[file_id].stale_count == 1
+            assert store.list_facts(source_id=file_id)[0].status == "stale"
+        finally:
+            store.close()

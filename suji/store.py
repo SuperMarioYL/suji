@@ -13,7 +13,10 @@ Schema (two tables):
   can diff old vs new on mutation), and ``capture_fingerprint`` the hash of the
   captured window text at the last capture (the capture-side "is there anything
   new" marker — a different representation, so it is never mixed with
-  ``fingerprint``).
+  ``fingerprint``). ``needs_rebaseline`` marks a row written before sources
+  recorded their own representation: its fingerprint is over the captured
+  window text, so the first check re-baselines it through its fetcher instead
+  of reporting a false mutation.
 * ``facts`` — one row per discrete captured fact. ``source_fingerprint`` is
   the content hash *at capture time*; ``status`` is only ever written by the
   cascade (fresh → stale), never by the user.
@@ -60,7 +63,8 @@ CREATE TABLE IF NOT EXISTS sources (
     last_content       TEXT NOT NULL DEFAULT '',
     last_checked_at    TEXT NOT NULL DEFAULT '',
     created_at         TEXT NOT NULL,
-    capture_fingerprint TEXT NOT NULL DEFAULT ''
+    capture_fingerprint TEXT NOT NULL DEFAULT '',
+    needs_rebaseline   INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS facts (
@@ -82,6 +86,7 @@ CREATE INDEX IF NOT EXISTS idx_facts_status ON facts(status);
 # never alters an existing table, so each is added explicitly on open.
 _ADDED_SOURCE_COLUMNS = {
     "capture_fingerprint": "TEXT NOT NULL DEFAULT ''",
+    "needs_rebaseline": "INTEGER NOT NULL DEFAULT 0",
 }
 
 
@@ -152,11 +157,19 @@ class SuJiStore:
         existing = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(sources)")
         }
+        predates_source_representation = "capture_fingerprint" not in existing
         for column, spec in _ADDED_SOURCE_COLUMNS.items():
             if column not in existing:
                 self._conn.execute(
                     f"ALTER TABLE sources ADD COLUMN {column} {spec}"
                 )
+        if predates_source_representation:
+            # Rows written before capture_fingerprint existed stored their
+            # fingerprint and last_content over the captured window text, not
+            # over what their fetcher reads. Mark them so the first capture or
+            # re-check re-baselines them through the fetcher instead of
+            # reporting a mutation against the fetched representation.
+            self._conn.execute("UPDATE sources SET needs_rebaseline = 1")
 
     # ----- lifecycle -----
     def close(self) -> None:
@@ -302,6 +315,37 @@ class SuJiStore:
                 "UPDATE sources SET capture_fingerprint = ? WHERE id = ?",
                 (capture_fingerprint, source_id),
             )
+
+    def source_needs_rebaseline(self, source_id: int) -> bool:
+        """True when the row predates sources recording their own representation."""
+        row = self._conn.execute(
+            "SELECT needs_rebaseline FROM sources WHERE id = ?", (source_id,)
+        ).fetchone()
+        return bool(row["needs_rebaseline"]) if row else False
+
+    def rebaseline_source(self, source_id: int, content: str) -> str:
+        """Re-record a legacy source in its own representation without staling.
+
+        The row's stored fingerprint and ``last_content`` were taken over the
+        captured window text, so comparing them with what the source's fetcher
+        reads would look like a mutation and stale every fact. Record the
+        fetched revision instead and re-bind the existing facts to it, leaving
+        their status untouched. Returns the new fingerprint.
+        """
+        fp = fingerprint(content)
+        with self._conn:
+            self._conn.execute(
+                """UPDATE sources
+                   SET fingerprint = ?, last_content = ?, last_checked_at = ?,
+                       needs_rebaseline = 0
+                   WHERE id = ?""",
+                (fp, content, _now_iso(), source_id),
+            )
+            self._conn.execute(
+                "UPDATE facts SET source_fingerprint = ? WHERE source_id = ?",
+                (fp, source_id),
+            )
+        return fp
 
     def mark_source_checked(self, source_id: int) -> None:
         """Refresh ``last_checked_at`` after a successful re-check.
