@@ -48,9 +48,12 @@ def render(repo):
                 f'{anchor}" font-weight="{weight}">{escape(local(s))}</text>'
             )
 
+        def rows_of(s, width, size):
+            return textwrap.wrap(local(s), max(8, int(width / (size * 0.57)))) or [""]
+
         def para(x, y, s, width, size=18, color="muted", limit=3, anchor="start"):
-            rows = textwrap.wrap(local(s), max(8, int(width / (size * 0.57)))) or [""]
-            if len(rows) > limit:
+            rows = rows_of(s, width, size)
+            if limit is not None and len(rows) > limit:
                 rows = rows[:limit]
                 rows[-1] = rows[-1].rstrip(".") + "…"
             return "".join(
@@ -188,7 +191,15 @@ def render(repo):
                 )
             save("hero", w, h, name, tagline, b, mobile)
             # Source-backed architecture: different graphs share a readable blueprint.
-            h = 150 + len(nodes) * 145 if mobile else 570
+            title_rows = rows_of(
+                facts["architecture"]["title"],
+                344 if mobile else 900,
+                25 if mobile else 30,
+            )
+            card_top = (
+                int(round(84 + (len(title_rows) - 1) * 25 * 1.4 + 24)) if mobile else 142
+            )
+            h = card_top + 20 + len(nodes) * 145 if mobile else 570
             b = txt(28 if mobile else 44, 44, "ARCHITECTURE / DATA FLOW", 13, "muted") + para(
                 28 if mobile else 44,
                 84,
@@ -196,10 +207,10 @@ def render(repo):
                 344 if mobile else 900,
                 25 if mobile else 30,
                 "ink",
-                2,
+                None,
             )
             coords = (
-                [(28, 130 + i * 145, 344) for i in range(len(nodes))]
+                [(28, card_top + i * 145, 344) for i in range(len(nodes))]
                 if mobile
                 else [(44 + (i % 3) * 316, 142 + (i // 3) * 230, 276) for i in range(len(nodes))]
             )
@@ -290,7 +301,9 @@ def render(repo):
                     f'''" stroke="{p["primary"]}"/>'''
                 ) + txt(200, 213, name[:2].upper(), 28, "primary", "middle", 700)
                 for i, item in enumerate(items):
-                    b += card(28, 278 + i * 125, 344, item["title"], item["detail"], 112)
+                    card_y = 278 + i * 125
+                    b += line(f"M200 256V264H14V{card_y + 56}H28")
+                    b += card(28, card_y, 344, item["title"], item["detail"], 112)
             else:
                 b += (
                     '<ellipse cx="500" cy="337" rx="238" ry="176" fill="none" stroke="'
@@ -333,15 +346,30 @@ def render(repo):
         for i, step in enumerate(record["steps"]):
             label = local(site["demo"]["steps"][i]["label"])
             body = local(site["demo"]["steps"][i]["body"])
+            label_rows = rows_of(label, 688, 28)
+            body_rows = rows_of(body, 688, 19)
+            command_rows = rows_of(step["command"], 688, 16)
+            body_y = 148 + (len(label_rows) - 1) * 28 * 1.4
+            body_bottom = body_y + (len(body_rows) - 1) * 19 * 1.4
+            divider_y = body_bottom + 35
+            command_y = divider_y + 36
+            command_bottom = command_y + (len(command_rows) - 1) * 16 * 1.4
             b = (
                 txt(36, 44, f"DEMO / STEP {i + 1:02}", 13, "muted")
                 + para(36, 89, label, 688, 28, "ink", 2)
-                + para(36, 148, body, 688, 19, "muted", 3)
+                + para(36, body_y, body, 688, 19, "muted", None)
             )
-            b += f'<path d="M36 236H724" stroke="{p["line"]}"/>' + para(
-                36, 272, step["command"], 688, 16, "primary", 2
+            b += f'<path d="M36 {divider_y:.1f}H724" stroke="{p["line"]}"/>' + para(
+                36, command_y, step["command"], 688, 16, "primary", 2
             )
-            save(f"demo-{i}", 760, 330, name + " demo " + str(i + 1), body, b)
+            save(
+                f"demo-{i}",
+                760,
+                int(round(command_bottom + 38)),
+                name + " demo " + str(i + 1),
+                body,
+                b,
+            )
 
     for mode in ["dark", "light"]:
         render_mode(mode)
