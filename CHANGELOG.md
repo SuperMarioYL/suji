@@ -6,7 +6,7 @@ each entry lists what actually changed in the code.
 
 ## 0.5.0 — 2027-01-01
 
-Fixes to the cascade's capture gate, source reading and legacy-database path.
+Fixes to the capture gate, source reading, legacy-database path and CLI query echo.
 
 - **An unchanged window no longer re-mints stale facts.** Re-capturing a window
   whose text had not changed extracted the old text again and stored it as fresh
