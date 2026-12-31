@@ -568,6 +568,181 @@ def test_recapture_then_recheck_heals_through_the_capture_path(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# Unchanged window after a cascade: the capture gate must mean "nothing new
+# to ingest", not re-mint the stale fact under the advanced source revision
+# (v0.5.0)
+# --------------------------------------------------------------------------- #
+class _StaleWindowCapturer:
+    """A capturer whose window still shows the pre-edit text.
+
+    Models the menu-bar loop's next tick after an external edit + cascade:
+    the AX window has not refreshed, so it keeps reporting V1 while the file
+    on disk is already V2.
+    """
+
+    def __init__(self, path: str, text: str, app_bundle: str = "com.kingsoft.writer"):
+        self._path = path
+        self._text = text
+        self._app = app_bundle
+
+    def capture(self) -> CapturedText:
+        return CapturedText(
+            text=self._text,
+            app_bundle=self._app,
+            doc_url_or_id=self._path,
+            doc_title=os.path.basename(self._path),
+            capture_context="ax",
+        )
+
+
+class _FlakyExtractor:
+    """Fails the first extraction, then delegates to the rule-based extractor."""
+
+    def __init__(self):
+        self.calls = 0
+        self._inner = RuleBasedExtractor()
+
+    def extract(self, text: str):
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("extractor unavailable")
+        return self._inner.extract(text)
+
+
+def test_unchanged_window_after_url_cascade_does_not_mint_a_fresh_fact(tmp_path):
+    """Re-capturing the stale window text must not undo the cascade verdict.
+
+    After the cascade advances the source to HTML_V2, the next capture tick
+    still sees the old AX_V1 window text. The unchanged-window gate must
+    return 0 without inserting the pre-edit fact again under fp(HTML_V2).
+    """
+    store = SuJiStore(str(tmp_path / "suji.db"))
+    try:
+        url = "https://mp.weixin.qq.com/s/abc"
+        cap = _UrlCapturer(_AX_TEXT_V1, url)
+        assert ingest_capture(
+            cap,
+            RuleBasedExtractor(),
+            store,
+            fetcher_for=lambda _r: _RecordingFetcher(_HTML_V1),
+        ) == 1
+        source_id = store.list_sources()[0].id
+
+        result = Cascade(
+            store, fetcher_for=lambda _r: _RecordingFetcher(_HTML_V2)
+        ).recheck_source(source_id)  # type: ignore[arg-type]
+        assert result.mutated is True
+        assert result.stale_count == 1
+
+        # Same unchanged window text; the source is now at HTML_V2.
+        later = _RecordingFetcher(_HTML_V2)
+        n = ingest_capture(
+            cap, RuleBasedExtractor(), store, fetcher_for=lambda _r: later
+        )
+        assert n == 0
+        assert later.calls == 0
+
+        facts = store.list_facts(source_id=source_id)  # type: ignore[arg-type]
+        assert len(facts) == 1
+        assert facts[0].status == "stale"
+        assert facts[0].source_fingerprint == fingerprint(_HTML_V1)
+        assert all(f.status != "fresh" for f in store.search_facts("4.2"))
+    finally:
+        store.close()
+
+
+def test_unchanged_window_after_file_cascade_does_not_mint_a_fresh_fact(tmp_path):
+    """The FILE path has the same capture-gate contract as URL sources."""
+    path = tmp_path / "report.txt"
+    path.write_text(_ARTICLE_V1, encoding="utf-8")
+
+    store = SuJiStore(str(tmp_path / "suji.db"))
+    try:
+        cap = _StaleWindowCapturer(str(path), _ARTICLE_V1)
+        assert ingest_capture(cap, RuleBasedExtractor(), store) == 2
+        source_id = store.list_sources()[0].id
+
+        path.write_text(_ARTICLE_V2, encoding="utf-8")
+        result = Cascade(store).recheck_source(source_id)  # type: ignore[arg-type]
+        assert result.mutated is True
+        assert result.stale_count == 2
+
+        # The window buffer still holds V1; re-capturing it adds nothing.
+        assert ingest_capture(cap, RuleBasedExtractor(), store) == 0
+        facts = store.list_facts(source_id=source_id)  # type: ignore[arg-type]
+        assert len(facts) == 2
+        assert {f.status for f in facts} == {"stale"}
+        assert {f.source_fingerprint for f in facts} == {fingerprint(_ARTICLE_V1)}
+    finally:
+        store.close()
+
+
+def test_new_window_text_after_cascade_adds_a_fresh_fact_under_the_new_fingerprint(tmp_path):
+    """The control: a genuinely changed window still ingests under the new revision."""
+    store = SuJiStore(str(tmp_path / "suji.db"))
+    try:
+        url = "https://mp.weixin.qq.com/s/abc"
+        assert ingest_capture(
+            _UrlCapturer(_AX_TEXT_V1, url),
+            RuleBasedExtractor(),
+            store,
+            fetcher_for=lambda _r: _RecordingFetcher(_HTML_V1),
+        ) == 1
+        source_id = store.list_sources()[0].id
+
+        result = Cascade(
+            store, fetcher_for=lambda _r: _RecordingFetcher(_HTML_V2)
+        ).recheck_source(source_id)  # type: ignore[arg-type]
+        assert result.mutated is True
+        assert result.stale_count == 1
+
+        ax_v2 = _AX_TEXT_V1.replace("4.2 亿", "4.3 亿").replace("12%", "15%")
+        n = ingest_capture(
+            _UrlCapturer(ax_v2, url),
+            RuleBasedExtractor(),
+            store,
+            fetcher_for=lambda _r: _RecordingFetcher(_HTML_V2),
+        )
+        assert n == 1
+
+        facts = store.list_facts(source_id=source_id)  # type: ignore[arg-type]
+        assert len(facts) == 2
+        fresh = [f for f in facts if f.status == "fresh"]
+        stale = [f for f in facts if f.status == "stale"]
+        assert len(fresh) == 1 and "4.3 亿" in fresh[0].text
+        assert fresh[0].source_fingerprint == fingerprint(_HTML_V2)
+        assert len(stale) == 1 and "4.2 亿" in stale[0].text
+    finally:
+        store.close()
+
+
+def test_failed_extraction_is_retried_on_the_next_unchanged_capture(tmp_path):
+    """record_capture runs after extraction, so a failed extraction is retried."""
+    store = SuJiStore(str(tmp_path / "suji.db"))
+    try:
+        fetcher = _RecordingFetcher(_HTML_V1)
+        inject = lambda _r: fetcher  # noqa: E731
+        cap = _UrlCapturer(_AX_TEXT_V1, "https://mp.weixin.qq.com/s/abc")
+
+        with pytest.raises(RuntimeError):
+            ingest_capture(cap, _FlakyExtractor(), store, fetcher_for=inject)
+
+        source_id = store.list_sources()[0].id
+        assert store.source_capture_fingerprint(source_id) == ""  # type: ignore[arg-type]
+        assert store.list_facts(source_id=source_id) == []  # type: ignore[arg-type]
+        assert fetcher.calls == 1
+
+        # The next tick sees the same window text; because the capture gate
+        # did not advance, extraction is retried and the facts are stored.
+        assert ingest_capture(cap, RuleBasedExtractor(), store, fetcher_for=inject) == 1
+        assert fetcher.calls == 2
+        assert len(store.list_facts(source_id=source_id)) == 1  # type: ignore[arg-type]
+        assert store.source_capture_fingerprint(source_id) == fingerprint(_AX_TEXT_V1)  # type: ignore[arg-type]
+    finally:
+        store.close()
+
+
+# --------------------------------------------------------------------------- #
 # Error paths on the fingerprint comparison: a read that yields nothing must
 # never be mistaken for source content (v0.4.0)
 # --------------------------------------------------------------------------- #

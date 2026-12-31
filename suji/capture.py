@@ -236,7 +236,6 @@ def capture_pipeline(capturer: Capturer) -> CapturedText:
 def source_content_for(
     ref: SourceRef,
     captured_text: str,
-    capture_fingerprint: str,
     store: SuJiStore,
     fetcher_for: Optional[Callable[[SourceRef], SourceFetcher]] = None,
 ) -> str:
@@ -250,9 +249,6 @@ def source_content_for(
     report a mutation. Non-fetchable sources (钉钉 / WPS cloud doc ids, which v0.1
     cannot re-read) keep the captured text as their content.
 
-    The source is only read when the window text changed since the last
-    capture; the 5-second loop otherwise reuses the content already stored.
-
     When the read yields nothing (offline, unreadable, 0-byte), the revision
     already recorded for this source is reused: the window text is the other
     representation the re-check compares against, so stamping it as the
@@ -264,11 +260,6 @@ def source_content_for(
         return captured_text
 
     existing = store.get_source_by_doc(ref.doc_url_or_id)
-    if existing is not None and (
-        store.source_capture_fingerprint(existing.id) == capture_fingerprint  # type: ignore[arg-type]
-    ):
-        return store.source_last_content(existing.id) or captured_text  # type: ignore[arg-type]
-
     fetcher = (fetcher_for or make_fetcher)(ref)
     content = read_source_content(fetcher, ref)
     if content is not None:
@@ -298,6 +289,15 @@ def ingest_capture(
     captured wording; de-duplication compares the canonical form, so the
     re-capture of the same window cannot store the same fact twice.
 
+    The window-text fingerprint recorded by :meth:`record_capture` is the
+    capture gate: when it matches the stored one, the window has not changed
+    and the capture is "nothing new to ingest" — return 0 without extracting
+    or inserting anything. The gate deliberately runs before the source read
+    and fact extraction, and :meth:`record_capture` runs only after extraction
+    succeeds, so a failed extraction is retried on the next tick. A fresh
+    fact can therefore only come from a capture whose window text changed;
+    moving facts fresh → stale stays the cascade's job.
+
     ``fetcher_for`` overrides how a source is read back (defaults to the same
     ``make_fetcher`` dispatch the cascade uses); tests inject a fake.
     """
@@ -312,10 +312,16 @@ def ingest_capture(
         capture_context=captured.capture_context,
     )
     capture_fp = fingerprint(text)
+
+    existing = store.get_source_by_doc(ref.doc_url_or_id)
+    if existing is not None and (
+        store.source_capture_fingerprint(existing.id) == capture_fp  # type: ignore[arg-type]
+    ):
+        return 0
+
     source_id = store.upsert_source(
-        ref, source_content_for(ref, text, capture_fp, store, fetcher_for)
+        ref, source_content_for(ref, text, store, fetcher_for)
     )
-    store.record_capture(source_id, capture_fp)
     fp = store.source_fingerprint(source_id)
 
     count = 0
@@ -331,4 +337,5 @@ def ingest_capture(
             note=ef.note,
         )
         count += 1
+    store.record_capture(source_id, capture_fp)
     return count
