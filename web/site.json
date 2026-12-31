@@ -58,22 +58,22 @@
     },
     {
       "title": {
-        "zh": "变化保留差异",
-        "en": "Keep the source diff"
+        "zh": "比较同一种表示",
+        "en": "Compare like with like"
       },
       "body": {
-        "zh": "重新校验发现内容变化时保存新旧 diff。",
-        "en": "A detected source change retains its old/new diff."
+        "zh": "抓取和重新校验都用同一 fetcher 读取来源本身，URL 按声明字符集解码；读不到就报 unverifiable，不会把旧状态当作通过。",
+        "en": "Capture and recheck read the source itself through the same fetcher, URLs decode with the declared charset, and an unreadable source is reported as unverifiable rather than counted as a pass."
       }
     },
     {
       "title": {
-        "zh": "可以无模型试用",
-        "en": "Try the rule path"
+        "zh": "变化保留差异",
+        "en": "Keep the source diff"
       },
       "body": {
-        "zh": "规则抽取器支持本地文件示例，不需要模型服务。",
-        "en": "The rule extractor supports a local-file example without a model service."
+        "zh": "重新校验发现内容变化时保存新旧 diff，并把旧事实标为 stale。",
+        "en": "A detected source change retains its old/new diff and marks old facts stale."
       }
     }
   ],
@@ -117,8 +117,8 @@
           "en": "How the implementation fits together"
         },
         "body": {
-          "zh": "Capturer 提供文本与来源标签，FactExtractor 提取陈述，ingest_capture 在窗口文本变化时经同一 fetcher 读取来源本身的内容，写入来源与事实表。provenance 规范化内容后计算 SHA-256；Cascade 用文件、URL 或 doc_id fetcher 重新读取，再将旧指纹事实标为 stale 并保存 diff。macOS 菜单栏是可选的 Accessibility 捕获入口，CLI 可以无界面使用。",
-          "en": "A Capturer supplies text and source labels, a FactExtractor produces statements, and ingest_capture reads the source itself through the same fetcher whenever the window text changes, storing sources and facts. provenance normalizes content before SHA-256 hashing. Cascade rereads file, URL or doc_id sources, marks old-fingerprint facts stale and stores a diff. The optional macOS menu bar provides Accessibility capture; the CLI can run headlessly."
+          "zh": "Capturer 提供文本与来源标签，FactExtractor 提取陈述，ingest_capture 在窗口文本变化时经同一 fetcher 读取来源本身的内容，写入来源与事实表；窗口文本未变时直接返回，不重复读取或抽取。provenance 规范化内容后计算 SHA-256；Cascade 用文件或 URL fetcher 重新读取，再将旧指纹事实标为 stale 并保存 diff，云文档 id 目前无法校验。URL 响应按 Content-Type 声明的字符集解码，以 ~ 开头的路径在文件访问和 watcher 边界展开。macOS 菜单栏是可选的 Accessibility 捕获入口，CLI 可以无界面使用。",
+          "en": "A Capturer supplies text and source labels, a FactExtractor produces statements, and ingest_capture reads the source itself through the same fetcher whenever the window text changes, storing sources and facts; an unchanged window returns early without re-reading or extracting. provenance normalizes content before SHA-256 hashing. Cascade rereads file or URL sources, marks old-fingerprint facts stale and stores a diff; cloud-document IDs are currently unverifiable. URL responses are decoded with the charset declared in Content-Type, and paths starting with ~ are expanded at the file-access and watcher boundaries. The optional macOS menu bar provides Accessibility capture; the CLI can run headlessly."
         },
         "image": {
           "light": "/assets/presentation/architecture-light.svg",
@@ -139,8 +139,8 @@
           "en": "Connect existing workflows"
         },
         "body": {
-          "zh": "SuJi 将抽取的事实、来源地址和捕获时的内容指纹保存在 SQLite，提供关键词回查，并在重新校验发现来源变化时标记旧事实失效。",
-          "en": "SuJi stores extracted facts, source addresses and capture-time fingerprints in SQLite, supports keyword lookup, and marks old facts stale when a recheck detects source changes."
+          "zh": "本地文本文件由 FileFetcher 读取 UTF-8 文本；HTTP URL 重新获取原始 HTML，并按响应声明的字符集解码；云文档 id 目前无法重新校验。macOS 菜单栏在授权后读取聚焦窗口的可访问文本，不做截图 OCR，是可选入口；CLI 提供 ask、sources 与 stale，其中 ask 是数据库关键词搜索，不是模型问答。基础示例使用规则抽取器，不需要模型服务。",
+          "en": "Local text files are read as UTF-8 by FileFetcher; HTTP URLs retrieve raw HTML and decode it with the response's declared charset; cloud-document IDs are currently unverifiable. With permission, the optional macOS menu bar reads accessible focused-window text rather than screenshots or OCR; the CLI provides ask, sources and stale, where ask is a database keyword search rather than model question answering. The basic example uses the rule extractor and needs no model service."
         },
         "image": {
           "light": "/assets/presentation/integrations-light.svg",
@@ -163,8 +163,19 @@
           "en": "Configuration and limits"
         },
         "body": {
-          "zh": "失效是整个来源版本级别，不是逐句真假判断或完整语义依赖分析。",
-          "en": "Invalidation is source-version based, not a per-statement truth judgment or complete semantic dependency analysis."
+          "zh": "SUJI_DB 默认为 ~/.suji/suji.db；SUJI_NO_LLM=1 显式使用规则抽取；模型端点默认 http://localhost:11434/v1，可改为其他地址，程序不强制网络隔离。未设置 NO_LLM 时会选择模型抽取器，请求失败不会自动转换成一次成功的规则抽取。",
+          "en": "SUJI_DB defaults to ~/.suji/suji.db; SUJI_NO_LLM=1 explicitly selects rule extraction; the model endpoint defaults to http://localhost:11434/v1 and can point elsewhere — network isolation is not enforced. Without NO_LLM the model extractor is selected, and a failed request does not become a successful rule extraction."
+        },
+        "code": "export SUJI_DB=\"$PWD/suji.db\"\nsuji ask \"任务\"\nsuji sources\nsuji stale\nsuji stale --list-only"
+      },
+      {
+        "title": {
+          "zh": "来源读取与旧记录",
+          "en": "Source reads and legacy rows"
+        },
+        "body": {
+          "zh": "来源无法读取（离线、云文档 id、临时为空的文件，或无法按声明字符集解码的响应）时返回 unverifiable 并跳过，不把旧 fresh 状态当作重新验证成功；单个来源读取失败只把该来源记为 unverifiable，其余来源仍会校验。旧版本（v0.2.0 及更早）创建的来源记录会在首次抓取或校验时按来源自身表示重建指纹，不误标失效。",
+          "en": "A source that cannot be read (offline, cloud-document id, a momentarily empty file, or a response that cannot be decoded under its declared charset) is reported as unverifiable and skipped, so a previous fresh label is not counted as a new successful verification; one source failing to read is marked unverifiable for that source while the remaining sources are still checked. Source rows created by v0.2.0 or earlier are re-baselined onto their own representation on the first capture or recheck instead of being falsely marked stale."
         }
       }
     ]
@@ -228,12 +239,16 @@
       "en": "Invalidation is source-version based, not a per-statement truth judgment or complete semantic dependency analysis."
     },
     {
-      "zh": "本轮未验证屏幕权限、实际 App 或模型抽取质量；页面标记本身在两次抓取之间变化时仍可能报告变更。",
-      "en": "This example does not validate screen permissions, real apps or model extraction quality; a page whose markup itself changes between two fetches can still report a change."
+      "zh": "本轮示例未验证屏幕权限、实际 App 或模型抽取质量；页面标记本身在两次抓取之间变化时仍可能报告变更，正文归一化仍未提供。",
+      "en": "This example does not validate screen permissions, real apps or model extraction quality; a page whose markup itself changes between two fetches can still report a change, and body normalization is still absent."
     },
     {
-      "zh": "无法读取的来源（离线、云文档 id、临时为空的文件）按“未校验”处理，不计入“无失效事实”，已有内容指纹保持不变。",
-      "en": "A source that cannot be read (offline, cloud-doc id, a momentarily empty file) is reported as unverified rather than as a clean check, and its recorded fingerprint is kept."
+      "zh": "无法读取的来源（离线、云文档 id、临时为空的文件、无法按声明字符集解码的响应）按“未校验”处理，不计入“无失效事实”，已有内容指纹保持不变。",
+      "en": "A source that cannot be read (offline, cloud-document id, a momentarily empty file, or a response that cannot be decoded under its declared charset) is reported as unverified rather than as a clean check, and its recorded fingerprint is kept."
+    },
+    {
+      "zh": "文件 watcher 只覆盖启动时已有的文件来源；新来源可显式运行 suji stale。",
+      "en": "File watching covers sources present at startup; run suji stale explicitly for new sources."
     }
   ],
   "footer": {
